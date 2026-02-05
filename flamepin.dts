@@ -1,0 +1,46 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    overlay-name = "Enable GPIO01(GPIO29) + GPIO11(GPIO31) on J12";
+    jetson-header-name = "Jetson 40pin Header";
+
+    /*
+     * Orin Nano DevKit은 모듈 SKU에 따라 compatible이 다를 수 있어
+     * 여러 SKU를 같이 넣어두는 게 안전합니다.
+     * (NVIDIA 문서에 devkit top-level dtb가 SKU별로 나뉜다고 명시)
+     */
+    compatible = "nvidia,p3768-0000+p3767-0000\0nvidia,p3768-0000+p3767-0001\0nvidia,p3768-0000+p3767-0003\0nvidia,p3768-0000+p3767-0004\0nvidia,p3768-0000+p3767-0005\0nvidia,p3768-0000+p3767-0000-super\0nvidia,p3768-0000+p3767-0001-super\0nvidia,p3768-0000+p3767-0003-super\0nvidia,p3768-0000+p3767-0004-super\0nvidia,p3768-0000+p3767-0005-super\0nvidia,p3509-0000+p3767-0000\0nvidia,p3509-0000+p3767-0001\0nvidia,p3509-0000+p3767-0003\0nvidia,p3509-0000+p3767-0004\0nvidia,p3509-0000+p3767-0005";
+    fragment@0 {
+        target = <&pinmux>;
+
+        __overlay__ {
+            pinctrl-names = "default";
+            pinctrl-0 = <&jetson_io_pinmux>;
+
+            jetson_io_pinmux: exp-header-pinmux {
+                /* J12 Pin 29: GPIO01 = PQ.05 = soc_gpio32_pq5 */
+                hdr40-pin29 {
+                    nvidia,pins = "soc_gpio32_pq5";
+                    nvidia,function = "rsvd0";
+                    nvidia,pull = <0x1>;          /* pullup */
+                    nvidia,tristate = <0x1>;      /* hi-z */
+                    nvidia,enable-input = <0x1>;  /* input enable (겸용) */
+                    nvidia,io-high-voltage = <0x0>;
+                    nvidia,lpdr = <0x0>;
+                };
+
+                /* J12 Pin 31: GPIO11 = PQ.06 = soc_gpio33_pq6 */
+                hdr40-pin31 {
+                    nvidia,pins = "soc_gpio33_pq6";
+                    nvidia,function = "rsvd0";
+                    nvidia,pull = <0x1>;          /* pullup */
+                    nvidia,tristate = <0x1>;      /* hi z */
+                    nvidia,enable-input = <0x1>;  /* input enable (겸용) */
+                    nvidia,io-high-voltage = <0x0>;
+                    nvidia,lpdr = <0x0>;
+                };
+            };
+        };
+    };
+};
