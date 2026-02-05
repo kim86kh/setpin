@@ -1,123 +1,98 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 사용법:
-#   ./build_dtbo_to_boot_and_extlinux.sh input.dts
-#   ./build_dtbo_to_boot_and_extlinux.sh input.dts output.dtbo
-#
-# 동작:
-#  1) dtc로 dtbo 컴파일
-#  2) /boot에 dtbo 복사(덮어쓰기)
-#  3) /boot/extlinux/extlinux.conf의 OVERLAYS 라인에 dtbo 경로(/boot/xxx.dtbo) 추가 (중복 방지)
-#     - OVERLAYS 라인이 여러 개면 "모든 OVERLAYS 라인"에 동일하게 추가합니다. (가장 안전)
-
 if [[ $# -lt 1 || $# -gt 2 ]]; then
   echo "Usage: $0 <input.dts> [output.dtbo]"
   exit 1
 fi
 
 DTS="$1"
-if [[ ! -f "$DTS" ]]; then
-  echo "[ERR] DTS not found: $DTS"
-  exit 1
-fi
+[[ -f "$DTS" ]] || { echo "[ERR] DTS not found: $DTS"; exit 1; }
 
 OUT_DTBO="${2:-$(basename "${DTS%.*}").dtbo}"
 BOOT_DTBO="/boot/$OUT_DTBO"
 
 EXTLINUX="/boot/extlinux/extlinux.conf"
+TMP_EXT="/boot/extlinux/extlinux.conf.tmp"
 
-# dtc 확인
-if ! command -v dtc >/dev/null 2>&1; then
-  echo "[ERR] dtc not found. Install it:"
+command -v dtc >/dev/null 2>&1 || {
+  echo "[ERR] dtc not found. Install:"
   echo "      sudo apt-get update && sudo apt-get install -y device-tree-compiler"
   exit 1
-fi
+}
 
-# extlinux 확인
-if [[ ! -f "$EXTLINUX" ]]; then
-  echo "[ERR] extlinux.conf not found: $EXTLINUX"
-  exit 1
-fi
+[[ -f "$EXTLINUX" ]] || { echo "[ERR] extlinux.conf not found: $EXTLINUX"; exit 1; }
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-TMP_DTBO="$TMP_DIR/$OUT_DTBO"
+# 1) dtbo compile
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+DTBO_PATH="$BUILD_DIR/$OUT_DTBO"
 
-echo "[INFO] Compile: $DTS -> $TMP_DTBO"
-dtc -I dts -O dtb -o "$TMP_DTBO" -@ "$DTS"
+echo "[INFO] Compile: $DTS -> $DTBO_PATH"
+dtc -I dts -O dtb -o "$DTBO_PATH" -@ "$DTS"
 
+# 2) copy dtbo to /boot (overwrite)
 echo "[INFO] Copy to /boot (overwrite): $BOOT_DTBO"
-sudo install -m 0644 "$TMP_DTBO" "$BOOT_DTBO"
+sudo install -m 0644 "$DTBO_PATH" "$BOOT_DTBO"
 
-# extlinux.conf 백업
+# 3) backup extlinux.conf
 TS="$(date +%Y%m%d_%H%M%S)"
 BACKUP="$EXTLINUX.bak_$TS"
 echo "[INFO] Backup extlinux.conf -> $BACKUP"
 sudo cp -a "$EXTLINUX" "$BACKUP"
 
-# OVERLAYS 라인에 dtbo 추가(중복 방지)
-# - 기존 OVERLAYS 라인이 있으면: 그 라인의 값 끝에 ",/boot/xxx.dtbo" 추가
-# - 이미 들어있으면: 아무 것도 안 함
-# - OVERLAYS 라인이 아예 없으면: 안전을 위해 "첫 LABEL 블록의 APPEND 아래"에 새 OVERLAYS 라인을 추가
-NEED_ADD_LINE=0
-if ! grep -qE '^[[:space:]]*OVERLAYS[[:space:]]+' "$EXTLINUX"; then
-  NEED_ADD_LINE=1
-fi
+# 4) update extlinux.conf safely via temp file + mv
+echo "[INFO] Update extlinux.conf OVERLAYS (safe write)"
 
-if [[ $NEED_ADD_LINE -eq 0 ]]; then
-  echo "[INFO] Update OVERLAYS lines (append if missing, skip if already present)"
-
-  # 모든 OVERLAYS 라인에 대해 처리
-  # - 라인에 /boot/OUT_DTBO 가 없으면 뒤에 추가
+if sudo grep -qE '^[[:space:]]*OVERLAYS[[:space:]]+' "$EXTLINUX"; then
+  # Update ALL OVERLAYS lines, append /boot/xxx.dtbo if missing
   sudo awk -v add="$BOOT_DTBO" '
-    function has_overlay(line, ov) {
-      # 공백 제거한 문자열에서 포함 여부 확인
-      gsub(/[ \t\r\n]/, "", line)
-      return index(line, ov) > 0
-    }
-
-    /^[ \t]*OVERLAYS[ \t]+/ {
-      line=$0
-      if (!has_overlay(line, add)) {
-        # 원본 라인에서 OVERLAYS 키워드 유지 + 값 뒤에 콤마로 추가
-        # 끝 공백 제거 후 콤마 추가
-        sub(/[ \t]*$/, "", $0)
-        $0 = $0 "," add
+    function strip_ws(s){ gsub(/[ \t\r\n]/,"",s); return s }
+    /^[ \t]*OVERLAYS[ \t]+/{
+      orig=$0
+      s=strip_ws($0)
+      if (index(s, add)==0) {
+        sub(/[ \t]*$/, "", orig)
+        orig = orig "," add
       }
+      print orig
+      next
     }
     { print }
-  ' "$EXTLINUX" | sudo tee "$EXTLINUX" >/dev/null
-
+  ' "$EXTLINUX" | sudo tee "$TMP_EXT" >/dev/null
 else
-  echo "[WARN] No OVERLAYS line found. Insert a new OVERLAYS line in the first LABEL block."
-
-  # 첫 LABEL 블록의 APPEND 다음 줄에 OVERLAYS 삽입
+  # No OVERLAYS line: insert after the first APPEND in first LABEL block
   sudo awk -v add="$BOOT_DTBO" '
-    BEGIN { in_first_label=0; inserted=0; }
-
-    /^[ \t]*LABEL[ \t]+/ {
-      if (in_first_label==0) in_first_label=1
-    }
-
-    {
-      print
+    BEGIN{ in_first_label=0; inserted=0 }
+    /^[ \t]*LABEL[ \t]+/ { if(in_first_label==0) in_first_label=1 }
+    { print
       if (in_first_label==1 && inserted==0 && $0 ~ /^[ \t]*APPEND[ \t]+/) {
         print "  OVERLAYS " add
         inserted=1
       }
     }
-  ' "$EXTLINUX" | sudo tee "$EXTLINUX" >/dev/null
-
-  if [[ $(grep -cE "^[[:space:]]*OVERLAYS[[:space:]]+$BOOT_DTBO([[:space:]]|$)" "$EXTLINUX" || true) -eq 0 ]]; then
-    echo "[ERR] Failed to insert OVERLAYS line. Restoring backup."
-    sudo cp -a "$BACKUP" "$EXTLINUX"
-    exit 1
-  fi
+  ' "$EXTLINUX" | sudo tee "$TMP_EXT" >/dev/null
 fi
+
+# sanity check: tmp file must not be empty and should contain at least one LABEL
+if ! sudo test -s "$TMP_EXT"; then
+  echo "[ERR] Generated temp extlinux.conf is empty. Restoring backup."
+  sudo cp -a "$BACKUP" "$EXTLINUX"
+  sudo rm -f "$TMP_EXT"
+  exit 1
+fi
+if ! sudo grep -qE '^[[:space:]]*LABEL[[:space:]]+' "$TMP_EXT"; then
+  echo "[ERR] Temp extlinux.conf has no LABEL lines. Restoring backup."
+  sudo cp -a "$BACKUP" "$EXTLINUX"
+  sudo rm -f "$TMP_EXT"
+  exit 1
+fi
+
+# atomic replace
+sudo mv -f "$TMP_EXT" "$EXTLINUX"
+sudo sync
 
 echo "[OK] Done."
 echo "     dtbo: $BOOT_DTBO"
 echo "     extlinux: updated (backup: $BACKUP)"
-echo
 echo "Next: reboot to apply."
